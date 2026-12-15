@@ -56,7 +56,10 @@ claude -p "Reply with only the word READY. Do not use any tools." --model haiku 
 ```
 
 It waits for the network, retries up to 7 times over about an hour, writes a log, and shows a
-notification if it fails or your login has expired. That's all. It sends
+notification if it fails or your login has expired. On macOS it first clears
+Gatekeeper's quarantine flag on the `claude` binary and runs `claude --version`
+once (see [Gatekeeper after an update](#gatekeeper-after-an-update-macos)).
+That's all. It sends
 nothing anywhere except that prompt to Claude, through the official Claude
 Code CLI you already have installed.
 
@@ -103,6 +106,39 @@ headless run waits for a permission host to answer.
 `CLAUDE_CODE_OAUTH_TOKEN`, so it breaks the token file and falls back to the
 interactive login that the token exists to avoid.
 
+### Gatekeeper after an update (macOS)
+
+On 15 December 2026 the job fired at 05:59 and the first six attempts each
+timed out after 180 seconds. The window was only anchored at 07:06, on the
+last attempt. The API answered fine every time. A stack sample of each stuck
+process showed it had never got past the macOS loader (`_dyld_start`): Claude
+Code itself had not started.
+
+The day before, Homebrew had updated Claude Code. Homebrew marks every binary
+it downloads with the `com.apple.quarantine` flag, so the first launch of a new
+version waits for a click on macOS's *"downloaded from the internet, are you
+sure you want to open it?"* dialog. At 05:59 nobody is there to click, so each
+attempt waits until the watchdog kills it. Once someone approved the dialog
+that morning, the next attempt worked within two seconds.
+
+So before the first attempt the script now does two things:
+
+1. **Clears the quarantine flag on the `claude` binary**, if it is set
+   (`xattr -d com.apple.quarantine` on the file `claude` resolves to). It logs
+   `gatekeeper: cleared quarantine flag on …` when it does. Only that one file
+   is touched. If you installed Claude Code with the native installer
+   (`~/.local/bin/claude`), the flag is usually not set and this step does
+   nothing.
+2. **Runs `claude --version` once as a warm-up** and waits up to 15 minutes for
+   it, without the 180-second watchdog. A first launch can still be slow while
+   macOS scans a new binary, and the watchdog would otherwise kill it mid-scan
+   and start again. The log shows `warm-up: <version> ok (1s)`, or
+   `took Ns (slow first launch)` when it held things up.
+
+The warm-up alone doesn't fix the hang: a dialog that waits for a click would
+just use up the 15 minutes. Clearing the flag is what does it. See the
+security note on this below.
+
 ### Known upstream hangs
 
 These issues are open, so the settings above improve the odds and make a
@@ -132,6 +168,13 @@ Read these before installing, especially on a work computer.
   unsigned scripts by default and these scripts aren't signed. It doesn't
   change the policy for anything else. Read `windows/start-window.ps1`
   before installing.
+- **macOS: the script clears Gatekeeper's quarantine flag on `claude`.**
+  That means macOS does not ask before the first launch of each new Claude
+  Code version, which it otherwise would. It applies to that one binary only,
+  and Homebrew has already checked the download's checksum. If you'd rather
+  keep the prompt, delete the `clear_quarantine` line in `start-window.sh`,
+  and open `claude` once by hand after each update. Why the step is there:
+  [Gatekeeper after an update](#gatekeeper-after-an-update-macos).
 - **Read the scripts first.** They're short: about 400 lines in total,
   installers included.
 
@@ -240,6 +283,7 @@ On Windows, `LastTaskResult` 0 means success and 267009 means still running.
 | `claude not found`, exit 1 | Claude Code not installed where the script looks | Install it; the scripts check `~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin` and PATH |
 | `timed out after 180s` on every attempt | Claude hangs on start | Read the `diag:` line logged under it, then see [Why the scripts set these environment variables](#why-the-scripts-set-these-environment-variables) |
 | `diag: ... HTTP 405 ...` after a timeout | API was reachable, so the hang was inside the CLI | Known upstream issue; see the list below that section |
+| `timed out after 180s` right after a Claude Code update (macOS) | First launch waiting on the Gatekeeper dialog | The script clears the flag itself; if the log says `could not clear quarantine flag`, open `claude` once by hand. See [Gatekeeper after an update](#gatekeeper-after-an-update-macos) |
 | `network still unreachable` | No connection to api.anthropic.com | Check network, VPN or proxy |
 | Nothing in the log at the set time (macOS) | Job not loaded | Re-run `install.sh` |
 | Runs logged when you open the laptop, not at the set time | Computer was asleep and didn't wake, or was shut down | See [Will it help you?](#will-it-help-you) |
