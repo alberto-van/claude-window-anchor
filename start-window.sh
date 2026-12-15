@@ -48,6 +48,8 @@ export SHELL=/bin/sh
 export CLAUDE_CODE_DISABLE_SHELL_HEAD_START=1
 
 ATTEMPT_TIMEOUT=180                      # blind kill; above API_TIMEOUT_MS*retries so the CLI errors first
+DEBUG_DIR="$HOME/Library/Logs/claude-window-debug"   # per-attempt --debug-file, kept only on failure
+DEBUG_KEEP_DAYS=14
 NETWORK_WAIT_MAX=600                     # wait up to this long for api.anthropic.com to be reachable
 RETRY_DELAYS=(60 180 300 600 900 900)    # pauses before attempts 2..7 (~63 min total)
 
@@ -69,9 +71,10 @@ if [ -z "$CLAUDE_BIN" ]; then
   exit 1
 fi
 
-# Run claude with a hard timeout. Writes output to $1, returns 124 on timeout.
+# Run claude with a hard timeout. Writes output to $1 and Claude Code's debug
+# log to $2; on timeout also writes a stack sample next to it. Returns 124 on timeout.
 run_claude() {
-  local out_file="$1" pid waited=0
+  local out_file="$1" debug_file="$2" pid waited=0
   # Minimal ping: no MCP servers, plugins, settings, skills, tools or saved
   # session, so startup can't hang on connectors. OAuth login still applies.
   "$CLAUDE_BIN" -p 'Reply with only the word READY. Do not use any tools.' \
@@ -79,10 +82,18 @@ run_claude() {
     --strict-mcp-config --mcp-config '{"mcpServers":{}}' \
     --setting-sources "" --disable-slash-commands --tools "" \
     --permission-prompts none \
+    --debug-file "$debug_file" \
     --no-chrome --no-session-persistence >"$out_file" 2>&1 &
   pid=$!
   while kill -0 $pid 2>/dev/null; do
     if [ $waited -ge $ATTEMPT_TIMEOUT ]; then
+      # Before killing it, record where it is stuck: its child processes
+      # (a waiting shell or helper shows up here) and a 3 s stack sample.
+      {
+        echo "=== children of $pid at $(date '+%H:%M:%S')"
+        ps -o pid,stat,etime,command -p "$(pgrep -P $pid | paste -sd, -)" 2>/dev/null || echo "(none)"
+      } >>"$debug_file"
+      sample $pid 3 -file "${debug_file%.log}.sample.txt" >/dev/null 2>&1
       kill -9 $pid 2>/dev/null
       wait $pid 2>/dev/null
       echo "timed out after ${ATTEMPT_TIMEOUT}s" >"$out_file"
@@ -126,25 +137,92 @@ probe_api() {
     https://api.anthropic.com/v1/messages 2>&1 || echo "curl failed (exit $?)"
 }
 
+# Lid and power source: a closed lid forces a dark wake ~10 s after the 06:00
+# wake (2026-11-25, 2026-11-27), and that is when the CLI stalls.
+power_state() {
+  local lid src
+  lid="$(ioreg -r -k AppleClamshellState -d 4 | awk -F'= ' '/AppleClamshellState/{print $2; exit}')"
+  src="$(pmset -g ps | head -1 | sed -E "s/.*'(.*)'.*/\1/")"
+  echo "lid closed=${lid:-?} power=${src:-?}"
+}
+
+mkdir -p "$DEBUG_DIR"
+find "$DEBUG_DIR" -type f -mtime +$DEBUG_KEEP_DAYS -delete 2>/dev/null
+RUN_STAMP="$(date '+%Y-%m-%d_%H%M%S')"
+
+# Warm-up: launch the binary once with `--version` (no network, no login) and
+# let it finish before the timed attempts. The first launch of a new binary
+# can be slow while macOS scans it, and the 180 s watchdog below would kill it
+# mid-scan. Waits up to WARMUP_MAX. See README, "Gatekeeper after an update".
+WARMUP_MAX=900
+warm_up() {
+  local pid waited=0 ver
+  "$CLAUDE_BIN" --version >"$OUT_FILE" 2>&1 &
+  pid=$!
+  while kill -0 $pid 2>/dev/null; do
+    if [ $waited -ge $WARMUP_MAX ]; then
+      kill -9 $pid 2>/dev/null; wait $pid 2>/dev/null
+      log "warm-up: claude --version still not done after ${WARMUP_MAX}s — killed, trying anyway"
+      return 1
+    fi
+    sleep 1
+    waited=$((waited + 1))
+  done
+  wait $pid
+  ver="$(head -1 "$OUT_FILE" | tr -d '\n')"
+  if [ $waited -ge 5 ]; then
+    log "warm-up: $ver took ${waited}s (slow first launch)"
+  else
+    log "warm-up: $ver ok (${waited}s)"
+  fi
+}
+
+# Gatekeeper: Homebrew installs each new Claude Code binary with the
+# com.apple.quarantine flag, so its first launch waits for a click on macOS's
+# "downloaded from the internet" dialog. Nobody is there to click at 05:59,
+# and every attempt hangs in the loader (_dyld_start) until someone does
+# (2026-12-15: anchored at 07:06 instead of 06:00). Clear the flag on the
+# claude binary only; nothing else is touched. Homebrew has already checked
+# the download's checksum. See README, "Gatekeeper after an update".
+clear_quarantine() {
+  local real
+  real="$(readlink -f "$CLAUDE_BIN")"
+  if xattr -p com.apple.quarantine "$real" >/dev/null 2>&1; then
+    if xattr -d com.apple.quarantine "$real" 2>/dev/null; then
+      log "gatekeeper: cleared quarantine flag on $real"
+    else
+      log "gatekeeper: could not clear quarantine flag on $real — first launch may wait for a click"
+    fi
+  fi
+}
+clear_quarantine
+warm_up
+
 MAX_ATTEMPTS=$(( ${#RETRY_DELAYS} + 1 ))
 for attempt in $(seq 1 $MAX_ATTEMPTS); do
   wait_for_network
-  log "attempt $attempt/$MAX_ATTEMPTS (model haiku) at $(date '+%H:%M')"
-  if run_claude "$OUT_FILE"; then
+  DEBUG_FILE="$DEBUG_DIR/${RUN_STAMP}-attempt${attempt}.log"
+  log "attempt $attempt/$MAX_ATTEMPTS (model haiku) at $(date '+%H:%M'), $(power_state)"
+  if run_claude "$OUT_FILE" "$DEBUG_FILE"; then
     log "anchored -> $(tr -d '\n' <"$OUT_FILE")"
+    rm -f "$DEBUG_FILE" "$DEBUG_DIR/latest"   # keep debug logs only for failures
     exit 0
   fi
 
   OUT="$(tr -d '\n' <"$OUT_FILE")"
   log "failed -> $OUT"
+  log "diag: debug log -> $DEBUG_FILE"
 
   # A timeout tells us nothing on its own; record the network path right now.
   case "$OUT" in
     *"timed out after"*)
       log "diag: api.anthropic.com -> $(probe_api)"
+      log "diag: $(power_state)"
+      log "diag: last debug line -> $(tail -n 1 "$DEBUG_FILE" 2>/dev/null | cut -c1-200)"
       # anthropics/claude-code#91987: a concurrent interactive session can hold
-      # a version-directory lock and stall a headless start.
-      log "diag: other claude processes -> $(pgrep -fl claude 2>/dev/null | grep -cv start-window)"
+      # a version-directory lock and stall a headless start. Count only the CLI
+      # (exact name), not the Claude desktop app's helper processes.
+      log "diag: other claude CLI processes -> $(pgrep -x claude 2>/dev/null | wc -l | tr -d ' ')"
       ;;
   esac
 
