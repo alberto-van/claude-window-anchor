@@ -69,6 +69,7 @@ Code CLI you already have installed.
 | Installer | `install.sh` (launchd job) | `windows/install-task.ps1` (Task Scheduler) |
 | Scheduled job | `~/Library/LaunchAgents/local.claude-window-anchor.plist` | Task named `Claude window anchor` |
 | Log | `~/Library/Logs/claude-window.log` | `%LOCALAPPDATA%\claude-window\claude-window.log` |
+| Debug logs (failed attempts only, kept 14 days) | `~/Library/Logs/claude-window-debug/` | — |
 | Token file (optional) | `oauth-token` in the repo folder | `oauth-token` in the repo folder |
 
 The job runs as you, only while you're signed in. No admin rights needed.
